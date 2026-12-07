@@ -1,11 +1,13 @@
 import express from 'express';
 import cors from 'cors';
-import { config } from './config/index.js';
+import { config, useQueue } from './config/index.js';
 import { logger } from './utils/logger.js';
 import { apiKeyAuth } from './middlewares/auth.middleware.js';
 import { sessionRouter } from './routes/session.routes.js';
 import { messageRouter } from './routes/message.routes.js';
 import { baileysService } from './services/baileys.service.js';
+import { queueService } from './services/queue.service.js';
+import { migrate, acquireSessionLock, releaseSessionLock, closePool } from './db/index.js';
 
 // Manejadores globales para evitar caídas imprevistas del proceso en producción 24/7
 process.on('uncaughtException', (err) => {
@@ -65,14 +67,42 @@ app.use((err, req, res, next) => {
 
 // Iniciar servidor y servicio de Baileys
 const server = app.listen(config.port, async () => {
-  logger.info(`Servidor HTTP iniciado en http://localhost:${config.port}`);
-  logger.info('Iniciando servicio de WhatsApp con Baileys...');
-  await baileysService.init();
+  logger.info(`Servidor HTTP iniciado en http://localhost:${config.port} (store: ${config.store})`);
+
+  try {
+    if (useQueue) {
+      await migrate();
+      // Durante un deploy sin downtime, espera a que la instancia anterior suelte la sesión.
+      // El HTTP ya responde, así que el healthcheck pasa y la plataforma puede apagar la anterior.
+      await acquireSessionLock(config.sessionId);
+    }
+
+    logger.info('Iniciando servicio de WhatsApp con Baileys...');
+    await baileysService.init();
+
+    if (useQueue) {
+      await queueService.start();
+    }
+  } catch (err) {
+    logger.fatal({ err }, 'Error fatal durante el arranque');
+    process.exit(1);
+  }
 });
 
 // Manejo de apagado elegante (Graceful Shutdown)
+let shuttingDown = false;
 const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   logger.info('Cerrando servidor y liberando recursos...');
+
+  // Forzar salida si el cierre se demora más de 10 segundos
+  setTimeout(() => {
+    logger.warn('Forzando apagado tras timeout de espera.');
+    process.exit(1);
+  }, 10000).unref();
+
+  queueService.stop();
 
   try {
     baileysService._destroySocket();
@@ -80,16 +110,16 @@ const shutdown = async () => {
     logger.error({ err }, 'Error al liberar socket durante el apagado');
   }
 
+  if (useQueue) {
+    // Liberar el lock permite que la nueva instancia tome la sesión de inmediato
+    await releaseSessionLock();
+    await closePool().catch((err) => logger.error({ err }, 'Error cerrando pool de Postgres'));
+  }
+
   server.close(() => {
     logger.info('Servidor HTTP cerrado.');
     process.exit(0);
   });
-
-  // Forzar salida si server.close() se demora más de 5 segundos
-  setTimeout(() => {
-    logger.warn('Forzando apagado tras timeout de espera.');
-    process.exit(1);
-  }, 5000).unref();
 };
 
 process.on('SIGINT', shutdown);

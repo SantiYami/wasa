@@ -7,9 +7,12 @@ import makeWASocket, {
 import QRCode from 'qrcode';
 import fs from 'fs';
 import { rm } from 'fs/promises';
+import { EventEmitter } from 'events';
 import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
 import { formatToJid, extractMentions } from '../utils/jid.js';
+import { getPool } from '../db/index.js';
+import { usePostgresAuthState, clearPostgresAuthState } from './auth/postgres-auth-state.js';
 
 export const ConnectionStatus = {
   DISCONNECTED: 'DISCONNECTED',
@@ -18,8 +21,13 @@ export const ConnectionStatus = {
   QR_READY: 'QR_READY',
 };
 
-class BaileysService {
+/**
+ * Eventos emitidos:
+ *  - 'connected': la sesión quedó abierta y lista para enviar
+ */
+class BaileysService extends EventEmitter {
   constructor() {
+    super();
     this.sock = null;
     this.status = ConnectionStatus.DISCONNECTED;
     this.qrRaw = null;
@@ -75,11 +83,7 @@ class BaileysService {
     this.status = ConnectionStatus.CONNECTING;
 
     try {
-      if (!fs.existsSync(config.sessionDir)) {
-        fs.mkdirSync(config.sessionDir, { recursive: true });
-      }
-
-      const { state, saveCreds } = await useMultiFileAuthState(config.sessionDir);
+      const { state, saveCreds } = await this._loadAuthState();
       this.saveCreds = saveCreds;
 
       const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({
@@ -116,10 +120,31 @@ class BaileysService {
   }
 
   /**
+   * Carga las credenciales desde el almacenamiento configurado (disco o Postgres).
+   */
+  async _loadAuthState() {
+    if (config.store === 'postgres') {
+      logger.info(`Usando sesión almacenada en Postgres (session_id="${config.sessionId}")`);
+      return usePostgresAuthState(getPool(), config.sessionId);
+    }
+
+    if (!fs.existsSync(config.sessionDir)) {
+      fs.mkdirSync(config.sessionDir, { recursive: true });
+    }
+    return useMultiFileAuthState(config.sessionDir);
+  }
+
+  /**
    * Configura los listeners de eventos de Baileys.
    */
   _bindEvents() {
-    this.sock.ev.on('creds.update', this.saveCreds);
+    this.sock.ev.on('creds.update', async () => {
+      try {
+        await this.saveCreds();
+      } catch (err) {
+        logger.error({ err }, 'Error guardando credenciales');
+      }
+    });
 
     this.sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
@@ -170,6 +195,7 @@ class BaileysService {
         this.qrImage = null;
         this.user = this.sock.user;
         logger.info(`WhatsApp conectado exitosamente como ${this.user?.name || this.user?.id}`);
+        this.emit('connected');
       }
     });
   }
@@ -393,7 +419,11 @@ class BaileysService {
     this.qrImage = null;
     this.user = null;
 
-    if (fs.existsSync(config.sessionDir)) {
+    if (config.store === 'postgres') {
+      await clearPostgresAuthState(getPool(), config.sessionId).catch((err) => {
+        logger.error({ err }, 'Error eliminando credenciales de Postgres');
+      });
+    } else if (fs.existsSync(config.sessionDir)) {
       await rm(config.sessionDir, { recursive: true, force: true }).catch((err) => {
         logger.error({ err }, 'Error eliminando directorio de sesión');
       });
