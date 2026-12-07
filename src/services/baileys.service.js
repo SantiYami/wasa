@@ -24,10 +24,14 @@ export const ConnectionStatus = {
 /**
  * Eventos emitidos:
  *  - 'connected': la sesión quedó abierta y lista para enviar
+ *  - 'qr': el socket está listo para vincular (QR o código de emparejamiento)
  */
 class BaileysService extends EventEmitter {
   constructor() {
     super();
+    // Guardados de credenciales en curso. Se encadenan para que no se pisen entre sí y para
+    // que una reconexión espere a que terminen antes de volver a leerlas del almacenamiento.
+    this.credsSaveChain = Promise.resolve();
     this.sock = null;
     this.status = ConnectionStatus.DISCONNECTED;
     this.qrRaw = null;
@@ -83,6 +87,10 @@ class BaileysService extends EventEmitter {
     this.status = ConnectionStatus.CONNECTING;
 
     try {
+      // Tras vincular, WhatsApp pide reiniciar (515) justo después de actualizar las credenciales.
+      // Si se leen antes de que termine ese guardado (lento con una DB remota), se pierde el vínculo.
+      await this.credsSaveChain;
+
       const { state, saveCreds } = await this._loadAuthState();
       this.saveCreds = saveCreds;
 
@@ -138,12 +146,11 @@ class BaileysService extends EventEmitter {
    * Configura los listeners de eventos de Baileys.
    */
   _bindEvents() {
-    this.sock.ev.on('creds.update', async () => {
-      try {
-        await this.saveCreds();
-      } catch (err) {
-        logger.error({ err }, 'Error guardando credenciales');
-      }
+    const saveCreds = this.saveCreds;
+    this.sock.ev.on('creds.update', () => {
+      this.credsSaveChain = this.credsSaveChain
+        .then(() => saveCreds())
+        .catch((err) => logger.error({ err }, 'Error guardando credenciales'));
     });
 
     this.sock.ev.on('connection.update', async (update) => {
@@ -158,6 +165,7 @@ class BaileysService extends EventEmitter {
         }
         this.status = ConnectionStatus.QR_READY;
         logger.info('Nuevo código QR generado y listo para escanear');
+        this.emit('qr');
       }
 
       if (connection === 'close') {
@@ -247,14 +255,17 @@ class BaileysService extends EventEmitter {
       throw new Error('La sesión ya está conectada.');
     }
 
-    if (!this.sock) {
-      await this.init();
-    }
-
     const cleanPhone = phoneNumber.replace(/\D/g, '');
     if (!cleanPhone || cleanPhone.length < 8) {
       throw new Error('Número de teléfono inválido para generar código de emparejamiento.');
     }
+
+    // El código vive lo que viva el socket que lo pidió. Baileys cierra el socket cuando se
+    // agotan los QR (~2.5 min) y se reconecta con otro, invalidando el código. Por eso se
+    // abre un socket nuevo y se pide el código al inicio de su ciclo: ventana completa.
+    const ready = this._waitForEvent('qr', 30000);
+    await this.restart();
+    await ready;
 
     try {
       const code = await this.sock.requestPairingCode(cleanPhone);
@@ -262,12 +273,30 @@ class BaileysService extends EventEmitter {
       return {
         phoneNumber: cleanPhone,
         code,
-        message: 'Ingresa este código en tu WhatsApp > Dispositivos vinculados > Vincular con el número de teléfono',
+        expiresInSeconds: 150,
+        message: 'Ingresa este código en tu WhatsApp > Dispositivos vinculados > Vincular con el número de teléfono. Válido por unos 2 minutos.',
       };
     } catch (error) {
       logger.error({ err: error }, 'Error solicitando Pairing Code');
       throw new Error(`Error generando Pairing Code: ${error.message}`);
     }
+  }
+
+  /**
+   * Espera a que se emita un evento, con timeout.
+   */
+  _waitForEvent(event, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.off(event, onEvent);
+        reject(new Error('WhatsApp no respondió a tiempo. Intenta de nuevo en unos segundos.'));
+      }, timeoutMs);
+      const onEvent = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      this.once(event, onEvent);
+    });
   }
 
   /**
