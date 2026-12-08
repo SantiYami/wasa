@@ -1,0 +1,30 @@
+# Blueprint de Render: https://render.com/docs/blueprint-spec
+# Despliegue: Render (free) + Supabase (free) + ping externo para que no se duerma.
+services:
+  - type: web
+    name: wasa
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npx --yes pnpm@11.17.0 install --frozen-lockfile
+    startCommand: node src/server.js
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: STORE
+        value: postgres
+      - key: SESSION_ID
+        value: default
+      - key: LOG_LEVEL
+        value: info
+      - key: QUEUE_SEND_DELAY_MS
+        value: "1500"
+      - key: QUEUE_MAX_ATTEMPTS
+        value: "5"
+      # Secretos: se piden al crear el servicio (no se guardan en el repo)
+      - key: DATABASE_URL
+        sync: false
+      - key: API_KEY
+        generateValue: true

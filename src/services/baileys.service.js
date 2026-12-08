@@ -7,9 +7,12 @@ import makeWASocket, {
 import QRCode from 'qrcode';
 import fs from 'fs';
 import { rm } from 'fs/promises';
+import { EventEmitter } from 'events';
 import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
 import { formatToJid, extractMentions } from '../utils/jid.js';
+import { getPool } from '../db/index.js';
+import { usePostgresAuthState, clearPostgresAuthState } from './auth/postgres-auth-state.js';
 
 export const ConnectionStatus = {
   DISCONNECTED: 'DISCONNECTED',
@@ -18,8 +21,17 @@ export const ConnectionStatus = {
   QR_READY: 'QR_READY',
 };
 
-class BaileysService {
+/**
+ * Eventos emitidos:
+ *  - 'connected': la sesión quedó abierta y lista para enviar
+ *  - 'qr': el socket está listo para vincular (QR o código de emparejamiento)
+ */
+class BaileysService extends EventEmitter {
   constructor() {
+    super();
+    // Guardados de credenciales en curso. Se encadenan para que no se pisen entre sí y para
+    // que una reconexión espere a que terminen antes de volver a leerlas del almacenamiento.
+    this.credsSaveChain = Promise.resolve();
     this.sock = null;
     this.status = ConnectionStatus.DISCONNECTED;
     this.qrRaw = null;
@@ -75,11 +87,11 @@ class BaileysService {
     this.status = ConnectionStatus.CONNECTING;
 
     try {
-      if (!fs.existsSync(config.sessionDir)) {
-        fs.mkdirSync(config.sessionDir, { recursive: true });
-      }
+      // Tras vincular, WhatsApp pide reiniciar (515) justo después de actualizar las credenciales.
+      // Si se leen antes de que termine ese guardado (lento con una DB remota), se pierde el vínculo.
+      await this.credsSaveChain;
 
-      const { state, saveCreds } = await useMultiFileAuthState(config.sessionDir);
+      const { state, saveCreds } = await this._loadAuthState();
       this.saveCreds = saveCreds;
 
       const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({
@@ -116,10 +128,30 @@ class BaileysService {
   }
 
   /**
+   * Carga las credenciales desde el almacenamiento configurado (disco o Postgres).
+   */
+  async _loadAuthState() {
+    if (config.store === 'postgres') {
+      logger.info(`Usando sesión almacenada en Postgres (session_id="${config.sessionId}")`);
+      return usePostgresAuthState(getPool(), config.sessionId);
+    }
+
+    if (!fs.existsSync(config.sessionDir)) {
+      fs.mkdirSync(config.sessionDir, { recursive: true });
+    }
+    return useMultiFileAuthState(config.sessionDir);
+  }
+
+  /**
    * Configura los listeners de eventos de Baileys.
    */
   _bindEvents() {
-    this.sock.ev.on('creds.update', this.saveCreds);
+    const saveCreds = this.saveCreds;
+    this.sock.ev.on('creds.update', () => {
+      this.credsSaveChain = this.credsSaveChain
+        .then(() => saveCreds())
+        .catch((err) => logger.error({ err }, 'Error guardando credenciales'));
+    });
 
     this.sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
@@ -133,6 +165,7 @@ class BaileysService {
         }
         this.status = ConnectionStatus.QR_READY;
         logger.info('Nuevo código QR generado y listo para escanear');
+        this.emit('qr');
       }
 
       if (connection === 'close') {
@@ -170,6 +203,7 @@ class BaileysService {
         this.qrImage = null;
         this.user = this.sock.user;
         logger.info(`WhatsApp conectado exitosamente como ${this.user?.name || this.user?.id}`);
+        this.emit('connected');
       }
     });
   }
@@ -221,14 +255,17 @@ class BaileysService {
       throw new Error('La sesión ya está conectada.');
     }
 
-    if (!this.sock) {
-      await this.init();
-    }
-
     const cleanPhone = phoneNumber.replace(/\D/g, '');
     if (!cleanPhone || cleanPhone.length < 8) {
       throw new Error('Número de teléfono inválido para generar código de emparejamiento.');
     }
+
+    // El código vive lo que viva el socket que lo pidió. Baileys cierra el socket cuando se
+    // agotan los QR (~2.5 min) y se reconecta con otro, invalidando el código. Por eso se
+    // abre un socket nuevo y se pide el código al inicio de su ciclo: ventana completa.
+    const ready = this._waitForEvent('qr', 30000);
+    await this.restart();
+    await ready;
 
     try {
       const code = await this.sock.requestPairingCode(cleanPhone);
@@ -236,12 +273,30 @@ class BaileysService {
       return {
         phoneNumber: cleanPhone,
         code,
-        message: 'Ingresa este código en tu WhatsApp > Dispositivos vinculados > Vincular con el número de teléfono',
+        expiresInSeconds: 150,
+        message: 'Ingresa este código en tu WhatsApp > Dispositivos vinculados > Vincular con el número de teléfono. Válido por unos 2 minutos.',
       };
     } catch (error) {
       logger.error({ err: error }, 'Error solicitando Pairing Code');
       throw new Error(`Error generando Pairing Code: ${error.message}`);
     }
+  }
+
+  /**
+   * Espera a que se emita un evento, con timeout.
+   */
+  _waitForEvent(event, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.off(event, onEvent);
+        reject(new Error('WhatsApp no respondió a tiempo. Intenta de nuevo en unos segundos.'));
+      }, timeoutMs);
+      const onEvent = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      this.once(event, onEvent);
+    });
   }
 
   /**
@@ -393,7 +448,11 @@ class BaileysService {
     this.qrImage = null;
     this.user = null;
 
-    if (fs.existsSync(config.sessionDir)) {
+    if (config.store === 'postgres') {
+      await clearPostgresAuthState(getPool(), config.sessionId).catch((err) => {
+        logger.error({ err }, 'Error eliminando credenciales de Postgres');
+      });
+    } else if (fs.existsSync(config.sessionDir)) {
       await rm(config.sessionDir, { recursive: true, force: true }).catch((err) => {
         logger.error({ err }, 'Error eliminando directorio de sesión');
       });
